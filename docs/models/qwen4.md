@@ -465,6 +465,7 @@ The README table of `xtx` (before the model files) listed the main switches; thi
 | `XTX_Q4_MIXV` | on | `q4_mixer_v` (`0` = `q4_mixer`) |
 | `XTX_Q4_SCOREP` | on | paged indexer score with packed wave sums |
 | `XTX_PLE_RAM` | off | `1` = the whole PLE table in host memory (11.5 GB), so no gather waits for the disk |
+| `XTX_VERIFY_LOAD` | off | `1` = read the weights back from the device after the load and compare them with the file |
 | `XTX_PLE_ROWS_MB` | `640` | host cache of PLE table rows in MB (`0` = off) |
 | `XTX_Q4_PROMOTE` | on | copy the selected cold pools to VRAM before the sparse attention (`0` = read them in host memory) |
 | `XTX_Q4_PROMOTE_PF` | on | the same in the prefill |
