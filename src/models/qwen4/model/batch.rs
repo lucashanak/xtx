@@ -252,7 +252,7 @@ impl<'g> Q4<'g> {
                     .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64).buf(&vb.iproj)
                     .ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw_base).i64(self.idxr_slot_elems() as i64).ptr(pool)
                     .buf(&vb.qidx).i32(self.kv_ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32)
-                    .i32(self.kv.krot as i32).i32(self.kv.vrot as i32).buf(&pg.bt_dev).ptr(slot_ptr).i32(pg.max_pages as i32))?;
+                    .i32(self.kv.krot as i32).i32(self.kv.vrot as i32).ptr(pg.bt_slot_ptr(0)).ptr(slot_ptr).i32(pg.bt_stride() as i32))?;
             } else {
                 let _o = prof::op(|| Op::new("attn_prep").tok(nb));
                 self.launches.set(self.launches.get() + 1);
@@ -261,12 +261,12 @@ impl<'g> Q4<'g> {
                     .ptr(pos_ptr).i32(self.kv_ctx as i32).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps))
                     .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
                     .i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32)
-                    .buf(&pg.bt_dev).ptr(slot_ptr).i32(pg.max_pages as i32))?;
+                    .ptr(pg.bt_slot_ptr(0)).ptr(slot_ptr).i32(pg.bt_stride() as i32))?;
                 let _o = prof::op(|| Op::new("idx_prep").lt("qsa").tok(nb));
                 self.run(h, &pg.k.q4_idx_prep_ms, (u, 1, 1), 512, &mut Args::new()
                     .buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw_base).i64(self.idxr_slot_elems() as i64)
                     .ptr(pool).ptr(pos_ptr).ptr(slot_ptr).buf(&vb.qidx).i64(fb(self.eps))
-                    .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))?;
+                    .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).ptr(pg.bt_slot_ptr(0)).i32(pg.bt_stride() as i32))?;
             }
             let topk = self.hp.idx_top_k / self.hp.kpool;
             let score_gx = (spec::vscore_g() / u).max(96);
@@ -274,13 +274,13 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| Op::new("idx_score").lt("qsa").tok(nb));
                 self.run(h, &pg.k.q4_idx_score_ms, (score_gx, u, 1), 256, &mut Args::new()
                     .ptr(pool).buf(&vb.qidx).ptr(pos_ptr).ptr(slot_ptr)
-                    .buf(&va.scores).i32(va.lds as i32).i32(topk as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))?;
+                    .buf(&va.scores).i32(va.lds as i32).i32(topk as i32).ptr(pg.bt_slot_ptr(0)).i32(pg.bt_stride() as i32))?;
             }
             {
                 let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nb));
                 self.run(h, &pg.k.q4_idx_select3_ms, (u, 1, 1), 1024, &mut Args::new()
                     .buf(&va.scores).i32(va.lds as i32).ptr(pos_ptr).ptr(slot_ptr)
-                    .i32(topk as i32).buf(&va.sel).i32(QSA_SEL_ROW as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))?;
+                    .i32(topk as i32).buf(&va.sel).i32(QSA_SEL_ROW as i32).ptr(pg.bt_slot_ptr(0)).i32(pg.bt_stride() as i32))?;
             }
             self.promote(h, va.sel.ptr, nb, ly.kv_idx, kcl, vcl, false)?;
             let nsp = qsa_nsp();
@@ -304,14 +304,14 @@ impl<'g> Q4<'g> {
                 .ptr(pos_ptr).i32(self.kv_ctx as i32).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps))
                 .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
                 .i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32)
-                .buf(&pg.bt_dev).ptr(slot_ptr).i32(pg.max_pages as i32))?;
+                .ptr(pg.bt_slot_ptr(0)).ptr(slot_ptr).i32(pg.bt_stride() as i32))?;
             let pf = att_pf(base, &ly.wo, self.nsplit);
             let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
             let _o = prof::op(|| Op::new("attn").kv(per_key, nb, crate::core::shared::ATT_FPK, pos_ptr));
             self.run(h, &pg.k.fdx_ms[self.kv.tag()], (u + pf.2, 2, self.nsplit as u32), 128, &mut Args::new()
                 .buf(&vb.q16).ptr(kcl).ptr(vcl).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
-                .i32(self.kv_ctx as i32).i32(nb as i32).ptr(pos_ptr).ptr(slot_ptr).i32(pg.max_pages as i32)
-                .i32(self.nsplit as i32).buf(&va.po).buf(&va.pml).ptr(pf.0).i64(pf.1).buf(&pg.bt_dev))?;
+                .i32(self.kv_ctx as i32).i32(nb as i32).ptr(pos_ptr).ptr(slot_ptr).i32(pg.bt_stride() as i32)
+                .i32(self.nsplit as i32).buf(&va.po).buf(&va.pml).ptr(pf.0).i64(pf.1).ptr(pg.bt_slot_ptr(0)))?;
             let _o = prof::op(|| Op::new("attn_merge").tok(nb));
             self.run(h, &self.pk.merge_bs, (16, u, 1), 256, &mut Args::new()
                 .buf(&va.po).buf(&va.pml).i32(self.nsplit as i32).ptr(pos_ptr).i32(1)
@@ -560,7 +560,7 @@ impl<'g> Q4<'g> {
                     .ptr(meta.pos_of_ptr()).i32(self.kv_ctx as i32).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps))
                     .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
                     .i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32)
-                    .buf(&pg.bt_dev).ptr(meta.slot_of_ptr()).i32(pg.max_pages as i32));
+                    .ptr(pg.bt_slot_ptr(0)).ptr(meta.slot_of_ptr()).i32(pg.bt_stride() as i32));
             }
             let idx = Mat { nrows: spec::IDX_KR, ..ly.idx };
             {
@@ -578,7 +578,7 @@ impl<'g> Q4<'g> {
                     .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64).buf(&vb.iproj)
                     .ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw_base).i64(self.idxr_slot_elems() as i64).ptr(pool)
                     .buf(&vb.qidx).i32(self.kv_ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32)
-                    .i32(self.kv.krot as i32).i32(self.kv.vrot as i32).buf(&pg.bt_dev).ptr(meta.slot_of_ptr()).i32(pg.max_pages as i32));
+                    .i32(self.kv.krot as i32).i32(self.kv.vrot as i32).ptr(pg.bt_slot_ptr(0)).ptr(meta.slot_of_ptr()).i32(pg.bt_stride() as i32));
             }
             self.launches.set(self.launches.get() + 1);
             self.run(h, &pg.k.attn_prep_ms, (18, u, 1), 256, &mut Args::new()
@@ -586,11 +586,11 @@ impl<'g> Q4<'g> {
                 .ptr(meta.pos_of_ptr()).i32(self.kv_ctx as i32).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps))
                 .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
                 .i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32)
-                .buf(&pg.bt_dev).ptr(meta.slot_of_ptr()).i32(pg.max_pages as i32))?;
+                .ptr(pg.bt_slot_ptr(0)).ptr(meta.slot_of_ptr()).i32(pg.bt_stride() as i32))?;
             self.run(h, &pg.k.q4_idx_prep_ms, (u, 1, 1), 512, &mut Args::new()
                 .buf(&vb.iproj).ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw_base).i64(self.idxr_slot_elems() as i64)
                 .ptr(pool).ptr(meta.pos_of_ptr()).ptr(meta.slot_of_ptr()).buf(&vb.qidx).i64(fb(self.eps))
-                .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))
+                .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).ptr(pg.bt_slot_ptr(0)).i32(pg.bt_stride() as i32))
         } else {
             self.gemvb(h, mb, &ly.qkv, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
             self.launches.set(self.launches.get() + 1);
@@ -605,14 +605,14 @@ impl<'g> Q4<'g> {
                     .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64).buf(&vb.iproj)
                     .ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw_base).i64(self.idxr_slot_elems() as i64).ptr(pool)
                     .buf(&vb.qidx).i32(self.kv_ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32)
-                    .i32(self.kv.krot as i32).i32(self.kv.vrot as i32).buf(&pg.bt_dev).ptr(meta.slot_of_ptr()).i32(pg.max_pages as i32))
+                    .i32(self.kv.krot as i32).i32(self.kv.vrot as i32).ptr(pg.bt_slot_ptr(0)).ptr(meta.slot_of_ptr()).i32(pg.bt_stride() as i32))
             } else {
                 self.run(h, &pg.k.attn_prep_ms, (18, u, 1), 256, &mut Args::new()
                     .buf(&vb.proj).i32(ly.qkv.nrows as i32).ptr(p(mb, ly.qn)).ptr(p(mb, ly.kn)).ptr(kcl).ptr(vcl)
                     .ptr(meta.pos_of_ptr()).i32(self.kv_ctx as i32).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps))
                     .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
                     .i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32)
-                    .buf(&pg.bt_dev).ptr(meta.slot_of_ptr()).i32(pg.max_pages as i32))
+                    .ptr(pg.bt_slot_ptr(0)).ptr(meta.slot_of_ptr()).i32(pg.bt_stride() as i32))
             }
         }
     }

@@ -155,7 +155,7 @@ pub(crate) fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -
                 "min_p": d.min_p, "repeat_penalty": d.rep, "repeat_last_n": d.last_n,
                 "presence_penalty": d.pres, "frequency_penalty": d.freq}}, "total_slots": sh.np, "model_alias": sh.model_name,
                 "chat_template_caps": {"supports_parallel_tool_calls": true, "supports_tool_calls": true, "supports_tools": true, "supports_preserve_reasoning": true},
-                "is_sleeping": false, "build_info": "xtx"}).to_string())
+                "modalities": {"vision": crate::core::serve::media::on(), "audio": false}, "is_sleeping": false, "build_info": "xtx"}).to_string())
         }
         ("GET", "/slots") => {
             let cached = sh.slots_info.lock().unwrap().clone();
@@ -276,7 +276,7 @@ pub(crate) fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -
                     sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
                     return respond(&mut st, 400, &v.to_string());
                 }
-                if let Some(&bad_id) = resp.req.prompt.iter().find(|&&t| t < 0 || t as usize >= tk.n_vocab()) {
+                if let Some(bad_id) = crate::core::serve::media::bad_id(&resp.req.prompt, &resp.req.held, tk.n_vocab()) {
                     let ms = t_in.elapsed().as_secs_f64() * 1e3;
                     sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
                     return respond(&mut st, 400, &err_of(400, &format!("invalid token id {bad_id} in prompt")));
@@ -405,12 +405,12 @@ impl std::error::Error for ReqError {}
 pub(crate) fn bad(msg: impl Into<String>) -> anyhow::Error { anyhow::Error::new(ReqError { code: 400, ty: "invalid_request_error", msg: msg.into(), extra: json!({}) }) }
 
 /// q4text: the text keeps the special-token delimiters in the notation of the model's parser (ServePrep::push_text; chat only)
-pub(crate) struct GenReq { pub(crate) prompt: Vec<i32>, pub(crate) samp: Sampling, pub(crate) max_new: usize, pub(crate) stops: Vec<String>, pub(crate) ignore_eos: bool, pub(crate) n_probs: usize, pub(crate) test_delay_ms: u64, pub(crate) learn: bool, pub(crate) q4text: bool }
+pub(crate) struct GenReq { pub(crate) prompt: Vec<i32>, pub(crate) held: Vec<crate::core::serve::media::Held>, pub(crate) samp: Sampling, pub(crate) max_new: usize, pub(crate) stops: Vec<String>, pub(crate) ignore_eos: bool, pub(crate) n_probs: usize, pub(crate) test_delay_ms: u64, pub(crate) learn: bool, pub(crate) q4text: bool }
 
 /// what a chat request becomes before generation (model specific: Qwen3.6 = chat.rs + the lazy grammar, Qwen4 =
 /// chat4.rs + the non-lazy upstream grammar, already prefilled)
 /// out: the model's own output parser (None: the parsers below)
-pub(crate) struct ChatSetup { pub(crate) prompt: Vec<i32>, pub(crate) thinking: bool, pub(crate) info: Option<ToolsInfo>, pub(crate) grammar: Option<ToolGrammar>, pub(crate) q4_prefix: Option<String>, pub(crate) out: Option<Box<dyn OutParser>> }
+pub(crate) struct ChatSetup { pub(crate) prompt: Vec<i32>, pub(crate) held: Vec<crate::core::serve::media::Held>, pub(crate) thinking: bool, pub(crate) info: Option<ToolsInfo>, pub(crate) grammar: Option<ToolGrammar>, pub(crate) q4_prefix: Option<String>, pub(crate) out: Option<Box<dyn OutParser>> }
 /// The output parser of a chat format: the generated text (ServePrep::push_text with `special`) -> the message. `partial`:
 /// the text can continue (streaming).
 pub trait OutParser: Send { fn parse(&self, text: &str, partial: bool) -> Msg; }
@@ -602,7 +602,7 @@ impl SlotResponder {
             let max_new = max_new_of(b, &["max_completion_tokens", "max_tokens", "n_predict"]);
             let n_probs = n_probs_of(b, true)?;
             let req = GenReq {
-                prompt: std::mem::take(&mut cs.prompt), samp, max_new, stops, ignore_eos, n_probs, test_delay_ms, learn,
+                prompt: std::mem::take(&mut cs.prompt), held: std::mem::take(&mut cs.held), samp, max_new, stops, ignore_eos, n_probs, test_delay_ms, learn,
                 q4text: cs.q4_prefix.is_some() || cs.out.is_some(),
             };
             let include_usage = b.pointer("/stream_options/include_usage").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -614,7 +614,7 @@ impl SlotResponder {
             let prompt = prompt_of_tk(tk, b)?;
             let max_new = max_new_of(b, &["n_predict", "max_tokens"]);
             let req = GenReq {
-                prompt, samp, max_new, stops, ignore_eos, n_probs: n_probs_of(b, false)?, test_delay_ms, learn, q4text: false,
+                prompt, held: vec![], samp, max_new, stops, ignore_eos, n_probs: n_probs_of(b, false)?, test_delay_ms, learn, q4text: false,
             };
             let oai = kind == Kind::OaiText;
             Ok(SlotResponder {
@@ -734,10 +734,11 @@ pub(crate) fn error_response(err: &anyhow::Error) -> (u16, String) {
 
 pub(crate) fn run_prepared_job<'a>(e: &mut dyn Eng<'a>, mut resp: SlotResponder, cancel: &AtomicBool) -> Result<()> {
     let tk = e.tk();
-    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
+    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], held: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
     let grammar = resp.grammar.take();
     let res = e.gen(&req, grammar, cancel, &mut |s| resp.on_step(tk, 0, s))?;
     resp.req.prompt = req.prompt;
+    resp.req.held = req.held;
     if res.finish == "cancelled" { e.count_cancel(); return Ok(()); }
     resp.on_finish(tk, 0, &res);
     Ok(())
@@ -747,10 +748,11 @@ pub(crate) fn chat_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, can
     let sh = e.sh().clone();
     let tk = e.tk();
     let mut resp = SlotResponder::prepare(Kind::Chat, b, &sh, tk, tx.clone(), &mut |v| e.chat_setup(v))?;
-    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
+    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], held: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
     let grammar = resp.grammar.take();
     let res = e.gen(&req, grammar, cancel, &mut |s| resp.on_step(tk, 0, s))?;
     resp.req.prompt = req.prompt;
+    resp.req.held = req.held;
     if res.finish == "cancelled" { e.count_cancel(); return Ok(()); }
     resp.on_finish(tk, 0, &res);
     Ok(())
@@ -786,9 +788,10 @@ pub(crate) fn completion_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out
     let tk = e.tk();
     let kind = if oai { Kind::OaiText } else { Kind::Native };
     let mut resp = SlotResponder::prepare(kind, b, &sh, tk, tx.clone(), &mut |_| bail!("unused"))?;
-    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
+    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], held: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
     let res = e.gen(&req, None, cancel, &mut |s| resp.on_step(tk, 0, s))?;
     resp.req.prompt = req.prompt;
+    resp.req.held = req.held;
     if res.finish == "cancelled" { e.count_cancel(); return Ok(()); }
     resp.on_finish(tk, 0, &res);
     Ok(())

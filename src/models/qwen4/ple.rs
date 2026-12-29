@@ -27,6 +27,9 @@ pub fn ple_pf_on() -> bool {
     crate::models::qwen4::opts::opts().ple_pf
 }
 
+/// the id that the table is read with: every cell of an image is the placeholder `<|image_pad|>` (qwen4exp.ple.image_token_id)
+#[inline] fn pid(t: i32) -> i64 { crate::models::qwen4::vision::plain(t) as i64 }
+
 struct StealWork {
     items: Vec<(i64, usize)>,
     next: AtomicUsize,
@@ -162,9 +165,9 @@ impl Gather {
         let n = seq.len();
         let np = hp.ple_ngram - 1;
         let (mut prev, mut rbuf) = ([0i64; 8], [0u32; 64]);
-        for k in 0..np { let i = n as i64 - 1 - np as i64 + k as i64; prev[k] = if i < 0 { -1 } else { seq[i as usize] as i64 }; }
+        for k in 0..np { let i = n as i64 - 1 - np as i64 + k as i64; prev[k] = if i < 0 { -1 } else { pid(seq[i as usize]) }; }
         let rows = &mut rbuf[..hp.ple_heads()];
-        hp.ple_rows_into(seq[n - 1] as i64, &prev[..np], rows);
+        hp.ple_rows_into(pid(seq[n - 1]), &prev[..np], rows);
         let rb = self.row_bytes;
         if dst.len() < rows.len() * rb { bail!("PLE gather buffer too small"); }
         let fd = self.file.as_raw_fd();
@@ -289,9 +292,9 @@ impl Gather {
         let mut cache = self.rows.as_ref().map(|c| c.lock().unwrap());
         for i in 0..n {
             let e = start + i + 1;
-            for k in 0..np { let j = e as i64 - 1 - np as i64 + k as i64; prev[k] = if j < 0 { -1 } else { seq[j as usize] as i64 }; }
+            for k in 0..np { let j = e as i64 - 1 - np as i64 + k as i64; prev[k] = if j < 0 { -1 } else { pid(seq[j as usize]) }; }
             let rows = &mut rbuf[..nh];
-            hp.ple_rows_into(seq[e - 1] as i64, &prev[..np], rows);
+            hp.ple_rows_into(pid(seq[e - 1]), &prev[..np], rows);
             let tok_off = i * per;
             for (hh, &r) in rows.iter().enumerate() {
                 if r as u64 >= self.nrows { bail!("PLE row {r} out of range"); }

@@ -8,6 +8,7 @@ pub mod cache;
 pub mod engine;
 pub mod hsnap;
 pub mod http;
+pub mod media;
 pub mod policy;
 pub mod sched;
 pub mod stats;
