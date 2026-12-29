@@ -21,6 +21,8 @@ use std::time::Instant;
 pub trait PromptKv: SlotState + Decode {
     /// the model uses the paged KV pool (the prefix cache then works on pages)
     fn paged(&self) -> bool;
+    /// `slot` gets a sequence that starts with `prompt`: a model with image input sets the positions of the images
+    fn set_layout(&self, _h: &Hip, _slot: usize, _prompt: &[i32]) -> Result<()> { Ok(()) }
     /// the K/V regions may lie in pinned host memory (`--kv-cold-tokens`)
     fn tiered(&self) -> bool { false }
     /// state of the K/V tiers for the request log

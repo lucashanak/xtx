@@ -69,7 +69,17 @@ fn media_part(b: &Value) -> Option<&'static str> {
 impl crate::core::chat::ChatFormat for Q4PrepCtx {
     fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> {
         // without a vision encoder the template would put a placeholder in the prompt and the model would invent the image
-        if let Some(m) = media_part(b) { return Err(bad(format!("{m} input is not supported: this server reads text only"))); }
+        let (mut held, mut swapped) = (vec![], None);
+        match media_part(b) {
+            None => {}
+            Some("image") if crate::core::serve::media::on() => {
+                let (c, im) = crate::models::qwen4::vision::store::take_images(b).map_err(|x| bad(format!("{x:#}")))?;
+                if let Some(m) = media_part(&c) { return Err(bad(format!("{m} input is not supported"))); }
+                held = im; swapped = Some(c);
+            }
+            Some(m) => return Err(bad(format!("{m} input is not supported: this server reads text only"))),
+        }
+        let b = swapped.as_ref().unwrap_or(b);
         // test hook (partial models never emit <tool_call>): tool_choice required (the prompt does not depend on it) and
         // the first token forced to <tool_call> (generate)
         let forced;
@@ -81,7 +91,7 @@ impl crate::core::chat::ChatFormat for Q4PrepCtx {
         // tool-text protection (as the Qwen3.6 path): special-token strings inside tool results / assistant text / history
         // tool calls stay ordinary text
         let ap = crate::models::qwen4::chat::apply_protected_cached(b, &self.k, Some(&self.protect), &self.gbnf_cache).map_err(|x| bad(format!("{x:#}")))?;
-        let prompt = self.protect.encode(tk, &ap.marked);
+        let prompt = if held.is_empty() { self.protect.encode(tk, &ap.marked) } else { crate::models::qwen4::vision::store::encode_prompt(&self.protect, tk, &ap.marked, &held)? };
         let info = if ap.choice_none { None } else { ToolsInfo::from_request_q4(b).map(|i| i.retain(&ap.allowed)) };
         let grammar = match &ap.grammar {
             Some(gb) => {
@@ -114,7 +124,7 @@ impl crate::core::chat::ChatFormat for Q4PrepCtx {
             }
             None => None,
         };
-        Ok((ChatSetup { prompt, thinking: true, info, grammar, q4_prefix: Some(ap.parse_prefix), out: None }, ftc))
+        Ok((ChatSetup { prompt, held, thinking: true, info, grammar, q4_prefix: Some(ap.parse_prefix), out: None }, ftc))
     }
 }
 
@@ -150,11 +160,20 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
     let layers = opt(a, "--layers").map(|v| v.split(',').map(|x| x.parse().unwrap()).collect());
     let multi_mode = !(np == 1 && kv_pool == ctx);
-    let m = if !multi_mode {
+    #[allow(unused_mut)]
+    let mut m = if !multi_mode {
         Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, crate::models::qwen4::cmd::ple_mode(a)?, nd > 0)?
     } else {
         Q4::new_with_slots(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, crate::models::qwen4::cmd::ple_mode(a)?, nd > 0, np, kv_pool)?
     };
+    if let Some(f) = argv(a, &["--mmproj"]) {
+        let n: u32 = argv(a, &["--image-max-tokens"]).map(|v| v.parse()).transpose().context("--image-max-tokens")?.unwrap_or(1024);
+        let t = Instant::now();
+        crate::models::qwen4::vision::store::init(&f, n, ctx)?;
+        m.set_vision(&h, &f, n)?;
+        crate::core::serve::media::enable();
+        println!("vision: {f}, at most {n} tokens per image, loaded in {:.1} s", t.elapsed().as_secs_f64());
+    }
     let graphs = !m.stream && !flag(a, "--no-graph");
     let mut dec = Decoder::new(&m, &h, graphs)?;
     if crate::models::qwen4::opts::opts().last_dec {

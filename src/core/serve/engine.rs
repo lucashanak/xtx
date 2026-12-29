@@ -152,12 +152,13 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                 msg: format!("request ({p} tokens) exceeds the available context size ({} tokens), try increasing it", m.ctx()),
                 extra: json!({"n_prompt_tokens": p, "n_ctx": m.ctx()}) }));
         }
-        if let Some(&bad_id) = r.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) { return Err(bad(format!("invalid token id {bad_id} in prompt"))); }
+        if let Some(bad_id) = crate::core::serve::media::bad_id(&r.prompt, &r.held, self.tk.n_vocab()) { return Err(bad(format!("invalid token id {bad_id} in prompt"))); }
         if crate::core::trace::on() { crate::core::trace::request(0); }
         let t0 = Instant::now();
         self.rec = stats::GenRec::default();
         let (save0, snap0, rest0) = (self.pc.cs.save_ms, self.pc.cs.snap_ms, self.pc.cs.restore_ms);
         let (reused, l0) = self.pc.prepare(self.m, self.h, &r.prompt)?;
+        self.m.set_layout(self.h, 0, &r.prompt)?;
         let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.pc.cs.requests += 1; self.pc.cs.prompt_tokens += p as u64; self.pc.cs.cache_tokens += reused as u64; self.pc.cs.prefill_tokens += (p - reused) as u64;
         // prefill up to the last prompt token in pieces (cancellable), stopping at the Opt 10 anchor positions and at the

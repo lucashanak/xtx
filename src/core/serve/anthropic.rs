@@ -1,4 +1,5 @@
 //! Anthropic's Messages API (POST /v1/messages, /v1/messages/count_tokens) on top of the chat-completions path: `to_chat`
+//! (images become image_url parts when the server has an encoder)
 //! turns the request into a chat-completions body, http.rs runs it like any other chat request, and `from_chat` /
 //! `Events` turn the answer back. Not supported by the engine and therefore handled here: images and binary documents
 //! become a text note, server-side tools (web_search_... etc.) are dropped (400 when nothing else is offered), and
@@ -24,6 +25,27 @@ fn text_of(c: &Value) -> Result<String, String> {
         }
         _ => Err("content must be a string or an array of content blocks".into()),
     }
+}
+/// the content of a user message or a tool result: a string, or chat-completions parts when the model takes images and there are some
+fn content_of(c: &Value) -> Result<Value, String> {
+    if !crate::core::serve::media::on() || !arr(c).iter().any(|b| s(b, "type") == "image") { return Ok(json!(text_of(c)?)); }
+    let (mut o, mut text): (Vec<Value>, bool) = (vec![], false);
+    for b in arr(c) {
+        if s(b, "type") == "image" {
+            let src = &b["source"];
+            let url = match s(src, "type") {
+                "base64" => format!("data:{};base64,{}", s(src, "media_type"), s(src, "data")),
+                "url" => s(src, "url").to_string(),
+                t => return Err(format!("image source type {t:?} is not supported")),
+            };
+            o.push(json!({"type": "image_url", "image_url": {"url": url}}));
+            text = false;
+        } else if let Some(t) = block_text(b)? {
+            o.push(json!({"type": "text", "text": if text { format!("\n{t}") } else { t }}));
+            text = true;
+        }
+    }
+    Ok(Value::Array(o))
 }
 /// one user / tool-result block as text (None: a block without text for the model)
 fn block_text(b: &Value) -> Result<Option<String>, String> {
@@ -69,13 +91,19 @@ fn push_msg(m: &Value, out: &mut Vec<Value>) -> Result<(), String> {
             // the results answer the calls of the turn before, so they come first
             let mut n = 0;
             for b in arr(content).iter().filter(|b| s(b, "type") == "tool_result") {
-                let mut t = text_of(&b["content"])?;
-                if b["is_error"] == json!(true) { t = format!("[The tool call failed]\n{t}"); }
+                let mut t = content_of(&b["content"])?;
+                if b["is_error"] == json!(true) {
+                    let note = "[The tool call failed]\n";
+                    match &mut t {
+                        Value::Array(p) => p.insert(0, json!({"type": "text", "text": note})),
+                        x => *x = json!(format!("{note}{}", x.as_str().unwrap_or(""))),
+                    }
+                }
                 out.push(json!({"role": "tool", "tool_call_id": s(b, "tool_use_id"), "content": t}));
                 n += 1;
             }
             let rest: Vec<Value> = arr(content).iter().filter(|b| s(b, "type") != "tool_result").cloned().collect();
-            if !rest.is_empty() || n == 0 { out.push(json!({"role": "user", "content": text_of(&Value::Array(rest))?})); }
+            if !rest.is_empty() || n == 0 { out.push(json!({"role": "user", "content": content_of(&Value::Array(rest))?})); }
         }
         r => return Err(format!("messages: unexpected role {r:?}")),
     }

@@ -320,6 +320,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
         if crate::core::trace::on() { crate::core::trace::request(s); }
         let t_req = Instant::now();
         let reused = self.pc.prepare_slot(self.m, self.h, s, &prompt, l0)?;
+        self.m.set_layout(self.h, s, &prompt)?;
         self.pc.cs.requests += 1;
         self.pc.cs.prompt_tokens += p as u64;
         self.pc.cs.cache_tokens += reused as u64;
@@ -469,6 +470,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
             _ => return Ok(()),
         };
         let seq_len = seq.len();
+        self.m.set_layout(self.h, s, &slots[s].as_ref().unwrap().resp.req.prompt)?;
         match backing {
             SwapBacking::HostRam { pages, kv_bytes, state_bytes, mtp_valid } => {
                 let t0 = Instant::now();
@@ -658,7 +660,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                         let msg = format!("request ({p} tokens) exceeds the available context size ({} tokens), try increasing it", self.m.ctx());
                         let v = json!({"error": {"code": 400, "message": msg, "type": "exceed_context_size_error", "n_prompt_tokens": p, "n_ctx": self.m.ctx()}});
                         Some((400, v.to_string()))
-                    } else if let Some(&bad_id) = pending[i].prepared.as_ref().unwrap().resp.req.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) {
+                    } else if let Some(bad_id) = pending[i].prepared.as_ref().map(|j| &j.resp.req).and_then(|r| crate::core::serve::media::bad_id(&r.prompt, &r.held, self.tk.n_vocab())) {
                         Some((400, err_of(400, &format!("invalid token id {bad_id} in prompt"))))
                     } else if (p + 1).div_ceil(crate::core::kvpool::PAGE_TOKENS) > self.m.total_pages() {
                         Some((503, err_of(503, "insufficient KV pool capacity")))

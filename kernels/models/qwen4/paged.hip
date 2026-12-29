@@ -25,6 +25,14 @@ static __device__ __forceinline__ int pg_pool(const int * __restrict__ bt, int p
     return (bt[p >> 4] << 4) | (p & 15);
 }
 
+// rotary position of pair i of the token at `pos`: the words below the page table (kvpool.rs, `rope_word`): t | dy << 18 | dx << 25.
+// Text has dy = dx = 0 and t = its text position; the pairs take t, y, x in turn (interleaved M-RoPE, sections 11 / 11 / 10).
+static __device__ __forceinline__ int pg_rope(const int * __restrict__ bt, int pos, int i) {
+    const unsigned w = (unsigned) bt[-1 - pos];
+    const int a = i % 3;
+    return (int)(w & 0x3ffffu) + (a == 1 ? (int)((w >> 18) & 127u) : a == 2 ? (int)(w >> 25) : 0);
+}
+
 static __device__ __forceinline__ long long k_off(int j, int d) {
     return ((long long)(j >> 2) << 10) + ((d >> 4) << 6) + ((j & 3) << 4) + (d & 15);
 }
@@ -73,14 +81,14 @@ static __device__ __forceinline__ float group128_sum(float v, float * red) {
     __syncthreads();
     return red[0] + red[1] + red[2] + red[3];
 }
-static __device__ __forceinline__ float idx_rope(float y, float * sx, int d, int pos, float theta_scale, int n_rot) {
+static __device__ __forceinline__ float idx_rope(float y, float * sx, int d, int pos, float theta_scale, int n_rot, const int * __restrict__ bt) {
     sx[d] = y;
     __syncthreads();
     float r = y;
     const int half = n_rot / 2;
     if (d < n_rot) {
         const int i = d % half;
-        float theta = (float) pos;
+        float theta = (float) pg_rope(bt, pos, i);
         for (int j = 0; j < i; ++j) theta *= theta_scale;
         const float c = cosf(theta), s = sinf(theta);
         r = d < half ? sx[d] * c - sx[d + half] * s : sx[d - half] * s + sx[d] * c;
@@ -221,7 +229,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_prep_b_paged(
     const int half = n_rot / 2;
     if (t < n_rot) {
         const int i = t % half;
-        float theta = (float) pos;
+        float theta = (float) pg_rope(bt, pos, i);
         for (int j = 0; j < i; ++j) theta *= theta_scale;
         const float c = cosf(theta), s = sinf(theta);
         r = t < half ? sx[t] * c - sx[t + half] * s : sx[t - half] * s + sx[t] * c;
@@ -263,8 +271,23 @@ extern "C" __global__ void __launch_bounds__(128) q4b_idx_pool_paged(
     m *= 0.25f;
     const float ps = group128_sum(m * m, red);
     const float py = m / sqrtf(ps / IDX_D + eps) * kn[d];
-    const float pr = idx_rope(py, sx, d, pos - 3, theta_scale, n_rot);
+    const float pr = idx_rope(py, sx, d, pos - 3, theta_scale, n_rot, bt);
     pool[(long long) pg_pool(bt, pos >> 2) * IDX_D + d] = (_Float16) pr;
+}
+
+// q4b_idx_raw with the rotary positions of the page table (indexer queries of the batched prefill)
+extern "C" __global__ void __launch_bounds__(512) q4b_idx_raw_paged(const float * __restrict__ proj, int ld, const float * __restrict__ qn,
+        _Float16 * __restrict__ raw, const int * __restrict__ posp, float * __restrict__ qout, float eps, float theta_scale, int n_rot, const int * __restrict__ bt) {
+    __shared__ float red[IDX_H][4];
+    __shared__ float sx[IDX_H][IDX_D];
+    const int t = blockIdx.x, tid = threadIdx.x, h = tid >> 7, d = tid & 127;
+    const int pos0 = posp[0], pos = pos0 + t, tail0 = (pos0 + (int) gridDim.x) & ~3;
+    const float * pr = proj + (long long) t * ld;
+    if (h == 0 && pos >= tail0) raw[(long long)(pos & IDXR_MASK) * IDX_D + d] = (_Float16) pr[d];
+    const float x = pr[IDX_D + tid];
+    const float ss = group128_sum(x * x, red[h]);
+    const float y = x / sqrtf(ss / IDX_D + eps) * qn[d];
+    qout[(long long) t * 512 + tid] = idx_rope(y, sx[h], d, pos, theta_scale, n_rot, bt);
 }
 
 template <bool V>
@@ -281,7 +304,7 @@ static __device__ __forceinline__ void idx_prep_paged_impl(
     const float x = proj[IDX_D + t];
     const float ss = group128_sum(x * x, red[h]);
     const float y = x / sqrtf(ss / IDX_D + eps) * qn[d];
-    qout[t] = idx_rope(y, sx[h], d, pos, theta_scale, n_rot);
+    qout[t] = idx_rope(y, sx[h], d, pos, theta_scale, n_rot, bt);
     if ((pos & 3) != 3) return;
     __syncthreads();
     auto cell = [&](int i) -> float {
@@ -297,7 +320,7 @@ static __device__ __forceinline__ void idx_prep_paged_impl(
     const float ps = group128_sum(m * m, red[h]);
     const float py = m / sqrtf(ps / IDX_D + eps) * kn[d];
     __syncthreads();
-    const float pr = idx_rope(py, sx[h], d, pos - 3, theta_scale, n_rot);
+    const float pr = idx_rope(py, sx[h], d, pos - 3, theta_scale, n_rot, bt);
     if (h == 0) pool[(long long) pg_pool(bt, pos >> 2) * IDX_D + d] = (_Float16) pr;
 }
 
@@ -344,7 +367,7 @@ static __device__ __forceinline__ void attn_idx_prep_paged_impl(
         const int half = n_rot / 2;
         if (t < n_rot) {
             const int i = t % half;
-            float theta = (float) pos;
+            float theta = (float) pg_rope(bt, pos, i);
             for (int j = 0; j < i; ++j) theta *= theta_scale;
             const float c = cosf(theta), s = sinf(theta);
             r = t < half ? sx[t] * c - sx[t + half] * s : sx[t - half] * s + sx[t] * c;
@@ -1951,7 +1974,7 @@ static __device__ __forceinline__ void attn_prep_head_paged(
     const int half = n_rot / 2;
     if (t < n_rot) {
         const int i = t % half;
-        float theta = (float) pos;
+        float theta = (float) pg_rope(bt, pos, i);
         for (int j = 0; j < i; ++j) theta *= theta_scale;
         const float c = cosf(theta), s = sinf(theta);
         r = t < half ? sx[t] * c - sx[t + half] * s : sx[t - half] * s + sx[t] * c;

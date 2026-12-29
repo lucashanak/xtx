@@ -189,6 +189,8 @@ struct PBufs {
     r: DevBuf, tok: DevBuf, pos: DevBuf, rows: DevBuf,
     hrows: Option<[DevBuf; 2]>, rows_ev: [crate::core::hip::Event; 2],
     n: usize, x: Option<PX>,
+    /// image rows of the current chunk (pinned: f32 [n][D], then the token indices [n]); None without an image encoder
+    img: RefCell<Option<DevBuf>>,
     /// PLE look-ahead across prefill calls: the tokens after the next prefill call (`prefill_ahead`), and the rows gathered for them
     hint: RefCell<Vec<i32>>, ahead: RefCell<Option<PleAhead>>, ahead_hits: Cell<usize>,
 }
@@ -304,6 +306,8 @@ pub struct Q4<'g> {
     head: Mat, head_mix: Mixer, embd: Mat,
     b: Bufs,
     pb: Option<PBufs>,
+    /// the image encoder (`--mmproj`) and the kernels that put its rows into the residual streams
+    vit: RefCell<Option<crate::models::qwen4::vision::vit::Vit>>, img_k: Option<(crate::core::hip::Module, [Kernel; 2])>,
     pub max_slots: usize,
     /// `--kv-cold-tokens`: the cold tier (None: off)
     pub cold: Option<cold::Cold>,
@@ -590,7 +594,7 @@ impl<'g> Q4<'g> {
             rows_ev: [h.event()?, h.event()?],
             n: ub,
             x: Some(PX::new(h, ub, ctx, px_cfg)?),
-            hint: RefCell::new(vec![]), ahead: RefCell::new(None), ahead_hits: Cell::new(0),
+            img: RefCell::new(None), hint: RefCell::new(vec![]), ahead: RefCell::new(None), ahead_hits: Cell::new(0),
         }) } else { None };
         let gather = if ple_on { Some(crate::models::qwen4::ple::Gather::new(g, path, &hp)?) } else { None };
         let vb = if mtp || max_slots > 1 {
@@ -625,7 +629,7 @@ impl<'g> Q4<'g> {
             Some(pg)
         } else { None };
         let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, b4, k, _m: (m, ms), layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
-                      head, head_mix, embd, b, pb, max_slots, kv_ctx, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
+                      head, head_mix, embd, b, pb, vit: RefCell::new(None), img_k: None, max_slots, kv_ctx, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
                       ple: gather, ple_layer, hcpf_fused: hcpf_fused(), qsa,
                       logits_from: Cell::new(0), qsa_short: Cell::new(false), pos_shift: Cell::new(0), gstride, mtp: mtpw, vb,
                       smp, smp_on: Cell::new(false), paged, cold };
@@ -1367,6 +1371,51 @@ impl<'g> Q4<'g> {
         self.prefill_b_slot(h, 0, pos0, hist, toks, true, dump, on_logits)?;
         Ok(())
     }
+    /// Attach the image encoder. Needs the paged K/V pool (its page table carries the 2D positions) and the batched prefill.
+    pub fn set_vision(&mut self, h: &Hip, mmproj: &str, max_tokens: u32) -> Result<()> {
+        use crate::models::qwen4::vision::vit::Vit;
+        if self.paged.is_none() { bail!("--mmproj needs the paged K/V pool (-np 2 or more)"); }
+        let regions = self.lent_scratch()?.map(|r| r.1);
+        if !Vit::fits(max_tokens, &regions) { bail!("--image-max-tokens {max_tokens}: the prefill scratch ({regions:?} bytes) is too small"); }
+        let pb = self.pb.as_ref().context("--mmproj needs the batched prefill")?;
+        *pb.img.borrow_mut() = Some(h.host_alloc(pb.n * (D * 4 + 4))?);
+        let m = h.load_module(&std::fs::read("kernels/img.hsaco").context("kernels/img.hsaco (run ./build.sh)")?)?;
+        let k = [h.kernel(&m, "q4_img_rows")?, h.kernel(&m, "q4_img_rows_h")?];
+        self.img_k = Some((m, k));
+        *self.vit.borrow_mut() = Some(Vit::load(h, mmproj, max_tokens)?);
+        Ok(())
+    }
+    /// the prefill scratch that holds nothing between two chunks: the token-mixer and the MoE region
+    fn lent_scratch(&self) -> Result<[(*mut c_void, usize); 2]> {
+        let x = self.pb.as_ref().and_then(|pb| pb.x.as_ref()).context("batched prefill buffers missing")?;
+        Ok([(x._bufs[1].ptr, x._bufs[1].bytes), (x._bufs[2].ptr, x._bufs[2].bytes)])
+    }
+    /// The encoder rows of the image cells of `chunk` -> the pinned buffer; images without rows are encoded first. The GPU must be
+    /// idle. Returns the number of cells.
+    fn image_rows(&self, h: &Hip, chunk: &[i32]) -> Result<usize> {
+        use crate::core::serve::media::{image_of, index_of, is_cell};
+        if !chunk.iter().any(|&t| is_cell(t)) { return Ok(0); }
+        let pb = self.pb.as_ref().unwrap();
+        let im = pb.img.borrow();
+        let dst = im.as_ref().context("image tokens without an image encoder")?.ptr;
+        let (mut n, mut cur): (usize, Option<(usize, std::sync::Arc<Vec<f32>>)>) = (0, None);
+        for (i, &t) in chunk.iter().enumerate().filter(|(_, &t)| is_cell(t)) {
+            if cur.as_ref().map(|c| c.0) != Some(image_of(t)) {
+                let vit = self.vit.borrow();
+                let vit = vit.as_ref().context("no image encoder")?;
+                let rows = crate::models::qwen4::vision::store::rows(image_of(t), |px| vit.encode(h, px, &self.lent_scratch()?))?;
+                cur = Some((image_of(t), rows));
+            }
+            let src = cur.as_ref().unwrap().1.get(index_of(t) * D..(index_of(t) + 1) * D).context("image cell without a row")?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), (dst as *mut f32).add(n * D), D);
+                *(p(dst, pb.n * D * 4) as *mut i32).add(n) = i as i32;
+            }
+            n += 1;
+        }
+        h.sync()?;
+        Ok(n)
+    }
     /// Slot-targeted batched (GEMM) prefill of `toks` starting at logical `pos0` into KV/state slot `slot`.
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_b_slot(&self, h: &Hip, slot: usize, mut pos0: usize, hist: &[i32], toks: &[i32], want_last_logits: bool,
@@ -1425,14 +1474,16 @@ impl<'g> Q4<'g> {
             if !use_pinned_ple {
                 let rows = match next_rows.take() { Some(r) => r, None => gather(&seq, start, u)? };
                 h.sync()?;
-                h.h2d(&pb.tok, &chunk.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>())?;
+                h.h2d(&pb.tok, &chunk.iter().flat_map(|&t| crate::models::qwen4::vision::plain(t).to_le_bytes()).collect::<Vec<u8>>())?;
                 h.h2d(&pb.pos, &(0..u).flat_map(|i| ((pos0 + i) as i32).to_le_bytes()).collect::<Vec<u8>>())?;
                 if self.ple.is_some() { h.h2d(&pb.rows, &rows)?; }
             } else {
                 h.sync()?;
-                h.h2d(&pb.tok, &chunk.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>())?;
+                h.h2d(&pb.tok, &chunk.iter().flat_map(|&t| crate::models::qwen4::vision::plain(t).to_le_bytes()).collect::<Vec<u8>>())?;
                 h.h2d(&pb.pos, &(0..u).flat_map(|i| ((pos0 + i) as i32).to_le_bytes()).collect::<Vec<u8>>())?;
             }
+            // the GPU is idle here and the scratch of the last chunk is dead: the encoder may use it
+            let n_img = self.image_rows(h, chunk)?;
             let has_dump = dump.is_some();
             let mut d = |name: &str, ptr: *mut c_void, n: usize| -> Result<()> {
                 if let Some(f) = dump.as_mut() { h.sync()?; for i in 0..u { f(name, done + i, p(ptr, i * n * 4), n)?; } }
@@ -1556,6 +1607,12 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| Op::new("embed").tok(u));
                 let ke = if hc_f16 { &self.b4.b_embed_rh } else { &self.k.b_embed };
                 self.run(h, ke, (u as u32, 1, 1), 64, &mut Args::new().ptr(p(base, self.embd.off)).buf(&pb.tok).buf(r_buf).i32(self.hp.n_vocab as i32).buf(&b.err))?;
+                if n_img > 0 {
+                    let im = pb.img.borrow();
+                    let rows = im.as_ref().unwrap().ptr;
+                    let (_, k) = self.img_k.as_ref().context("image kernels")?;
+                    self.run(h, &k[hc_f16 as usize], (n_img as u32, 1, 1), 64, &mut Args::new().ptr(rows).ptr(p(rows, pb.n * D * 4)).buf(r_buf))?;
+                }
                 d("hc_init", r_buf.ptr, HD)?;
             }
             for (ri, &il) in self.run_layers.iter().enumerate() {
@@ -1627,8 +1684,13 @@ impl<'g> Q4<'g> {
                             self.run(h, &self.k.b_idx_pool, (u as u32, 1, 1), 128, &mut Args::new().ptr(x.iproj).i32(IDX_PROJ_ROWS as i32).ptr(p(base, ly.ikn)).ptr(raw).ptr(pool)
                                 .ptr(posp).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
                         }
-                        self.run(h, &self.k.b_idx_raw, (u as u32, 1, 1), 512, &mut Args::new().ptr(x.iproj).i32(IDX_PROJ_ROWS as i32).ptr(p(base, ly.iqn)).ptr(raw)
+                        if let Some(pg) = &self.paged {
+                            self.run(h, &pg.k.q4b_idx_raw, (u as u32, 1, 1), 512, &mut Args::new().ptr(x.iproj).i32(IDX_PROJ_ROWS as i32).ptr(p(base, ly.iqn)).ptr(raw)
+                            .ptr(posp).ptr(x.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32).ptr(pg.bt_slot_ptr(slot)))?;
+                        } else {
+                            self.run(h, &self.k.b_idx_raw, (u as u32, 1, 1), 512, &mut Args::new().ptr(x.iproj).i32(IDX_PROJ_ROWS as i32).ptr(p(base, ly.iqn)).ptr(raw)
                             .ptr(posp).ptr(x.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+                        }
                         if (pos0 + u - 1 > QSA_SHORT_MAX || no_short()) && pos0 >= pfsel_min() {
                             sel_att = true;
                             let topk = self.hp.idx_top_k / self.hp.kpool;

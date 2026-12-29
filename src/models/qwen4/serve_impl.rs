@@ -24,6 +24,9 @@ impl PromptKv for Q4<'_> {
     #[inline] fn reset_all(&self, h: &Hip) -> Result<()> { Q4::reset(self, h) }
     fn tier_line(&self, h: &Hip) -> Result<Option<String>> { self.cold_line(h) }
     fn idle_work(&self, h: &Hip) -> Result<bool> { self.tier_idle(h) }
+    fn set_layout(&self, h: &Hip, slot: usize, prompt: &[i32]) -> Result<()> {
+        match &self.paged { Some(pg) => pg.set_rope(h, slot, prompt, &crate::models::qwen4::vision::store::grid_of), None => Ok(()) }
+    }
     #[inline] fn tiered(&self) -> bool { self.cold.is_some() }
     #[inline] fn ensure_pages(&self, h: &Hip, slot: usize, up_to_tokens: usize) -> Result<()> { Q4::ensure_pages(self, h, slot, up_to_tokens) }
     #[inline] fn available_pages(&self) -> usize { Q4::available_pages(self) }
