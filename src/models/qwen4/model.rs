@@ -547,6 +547,7 @@ impl<'g> Q4<'g> {
         if total_mb > budget_mb { bail!("needs ~{total_mb} MB > budget {budget_mb} MB (use --stream, fewer --layers, or --budget-mb)"); }
         let mut blocks: Vec<Option<DevBuf>> = (0..plans.len()).map(|_| None).collect();
         let mut staging = None;
+        let mut gather = None;
         let (files, rbuf) = (g.open_files(path)?, RefCell::new(vec![0u8; 16 << 20]));
         let upload = |pl: &Plan, base: *mut c_void| -> Result<()> {
             let mut buf = rbuf.borrow_mut();
@@ -567,7 +568,24 @@ impl<'g> Q4<'g> {
             staging = Some(h.alloc(weights - pin)?);
             if pin_embd { let bb = h.alloc(pin)?; upload(&plans[nl + 1], bb.ptr)?; blocks[nl + 1] = Some(bb); }
         } else {
-            for &i in &used { let bb = h.alloc(plans[i].bytes)?; upload(&plans[i], bb.ptr)?; blocks[i] = Some(bb); }
+            let t0 = std::time::Instant::now();
+            let mut pieces = vec![];
+            for &i in &used {
+                let bb = h.alloc(plans[i].bytes)?;
+                pieces.extend(plans[i].copies.iter().map(|&(dst, tensor, from, len)| crate::core::upload::Piece { dst: p(bb.ptr, dst) as usize, tensor, from, len }));
+                blocks[i] = Some(bb);
+            }
+            // the PLE table comes from the disk at the same time
+            gather = std::thread::scope(|s| -> Result<_> {
+                let t = ple_on.then(|| s.spawn(|| crate::models::qwen4::ple::Gather::new(g, path, &hp)));
+                crate::core::upload::upload(h, g, &files, &pieces)?;
+                println!("q4: weights on the device after {:.1} s", t0.elapsed().as_secs_f64());
+                t.map(|t| t.join().unwrap()).transpose()
+            })?;
+            if std::env::var("XTX_VERIFY_LOAD").is_ok_and(|v| v == "1") {
+                println!("q4: weights verified: {} bytes on the device equal the file", crate::core::upload::verify(h, g, &files, &pieces)?);
+            }
+            for &i in &used { for (dst, v) in &plans[i].host { h.h2d_ptr(p(blocks[i].as_ref().unwrap().ptr, *dst), v)?; } }
         }
         drop((files, rbuf));
         let a = |n: usize| h.alloc(n);
@@ -596,7 +614,7 @@ impl<'g> Q4<'g> {
             x: Some(PX::new(h, ub, ctx, px_cfg)?),
             img: RefCell::new(None), hint: RefCell::new(vec![]), ahead: RefCell::new(None), ahead_hits: Cell::new(0),
         }) } else { None };
-        let gather = if ple_on { Some(crate::models::qwen4::ple::Gather::new(g, path, &hp)?) } else { None };
+        if ple_on && gather.is_none() { gather = Some(crate::models::qwen4::ple::Gather::new(g, path, &hp)?); }
         let vb = if mtp || max_slots > 1 {
             Some(spec::VBufs::new(h, &m, &ms, n_gdn, hp.n_vocab, ctx, mtp, max_slots, nsplit, qsa.then(|| (kv.hsk(QSA_SCR), kv.hsv(QSA_SCR))))?)
         } else { None };

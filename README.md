@@ -13,6 +13,7 @@ Unofficial fork of [marbink/xtx](https://github.com/marbink/xtx). Based on upstr
 
 - **K/V pages in host RAM**: four requests with a 256k limit each on one 24 GB card. Old pages stay in pinned host memory and the GPU reads them there.
 - **Image input**: PNG, JPEG, WebP and GIF as base64. A new image takes 0.3 to 0.4 s; a repeated one comes from the prompt cache. Remote URLs are refused.
+- **Faster start**: the weights are read from the disk while the card copies them (20.5 GB over USB4: 9.8 s instead of 16.4 s to a ready server).
 - **Anthropic Messages API**: `/v1/messages` and `/v1/messages/count_tokens`, with tools and images.
 
 | Flag | Meaning |

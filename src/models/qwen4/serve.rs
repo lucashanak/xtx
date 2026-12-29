@@ -160,6 +160,10 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
     let layers = opt(a, "--layers").map(|v| v.split(',').map(|x| x.parse().unwrap()).collect());
     let multi_mode = !(np == 1 && kv_pool == ctx);
+    // the vision file comes into the page cache while the weights load; an error shows up at the real load
+    if let Some(f) = argv(a, &["--mmproj"]) {
+        std::thread::spawn(move || { if let Ok(mut f) = std::fs::File::open(f) { let _ = std::io::copy(&mut f, &mut std::io::sink()); } });
+    }
     #[allow(unused_mut)]
     let mut m = if !multi_mode {
         Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, crate::models::qwen4::cmd::ple_mode(a)?, nd > 0)?

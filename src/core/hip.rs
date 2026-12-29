@@ -138,6 +138,7 @@ impl Hip {
         self.check(unsafe { (sym!(self, b"hipHostMalloc\0", unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> Err))(&mut p, bytes.max(4), 0) }, "hipHostMalloc")?;
         Ok(DevBuf { ptr: p, bytes })
     }
+    pub fn host_free(&self, b: DevBuf) -> Result<()> { self.check(unsafe { (sym!(self, b"hipHostFree\0", unsafe extern "C" fn(*mut c_void) -> Err))(b.ptr) }, "hipHostFree") }
     pub fn stream_sync(&self) -> Result<()> {
         if crate::core::trace::on() { crate::core::trace::sync("stream"); }
         self.check(unsafe { (sym!(self, b"hipStreamSynchronize\0", unsafe extern "C" fn(*mut c_void) -> Err))(self.stream) }, "hipStreamSynchronize")
