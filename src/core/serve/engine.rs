@@ -432,6 +432,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                 }
             }
             println!("xtx serve: stopping (signal)");
+            if !self.h.drain(crate::core::serve::sched::EXIT_WAIT) { println!("xtx serve: the GPU did not become idle"); }
             std::process::exit(0);
         }
         let job = match jrx.recv_timeout(Duration::from_millis(250)) { Ok(j) => j, Err(RecvTimeoutError::Timeout) => continue, Err(RecvTimeoutError::Disconnected) => break };
@@ -486,6 +487,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                     job.tx.send(Out::Done(500, body)).ok();
                     println!("xtx serve: GPU unusable after the error, exiting (restart the container)");
                     std::thread::sleep(Duration::from_millis(500));
+                    self.h.drain(crate::core::serve::sched::EXIT_WAIT);
                     std::process::exit(3);
                 }
             }

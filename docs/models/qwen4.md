@@ -448,6 +448,7 @@ The README table of `xtx` (before the model files) listed the main switches; thi
 | `XTX_Q4_SEL3` | on | 3-pass radix select for the rows above 8192 pools (needs `XTX_Q4_SEL2`) |
 | `XTX_Q4_MIXV_VGPR` | off | `q4_mixer_vs` mixer variant |
 | `XTX_Q4_MIXV` | on | `q4_mixer_v` (`0` = `q4_mixer`) |
+| `XTX_Q4_SCOREP` | on | paged indexer score with packed wave sums |
 | `XTX_Q4_IC` | on | the `XTX_IC` cache policy on the Qwen4 decode and MTP paths |
 | `XTX_Q4_HCFUSE` | `3` | hyper-connection launches: `0` three launches, `1` `hc_pre_down` + `up_mix`, `2` `q4_mixer`, `3` `q4_mixer` + router |
 | `XTX_Q4_QSASPLIT` | `9` (QSA_SCR / 256; 1 to 64) | splits of the QSA decode / verify attention |

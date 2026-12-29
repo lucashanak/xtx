@@ -305,6 +305,8 @@ pub struct Q4<'g> {
     b: Bufs,
     pb: Option<PBufs>,
     pub max_slots: usize,
+    /// `--kv-cold-tokens`: the cold tier (None: off)
+    pub cold: Option<cold::Cold>,
     /// physical KV pool capacity in tokens (>= ctx when --kv-pool-tokens > ctx; == ctx otherwise)
     pub kv_ctx: usize,
     pub ctx: usize,
@@ -404,6 +406,7 @@ pub fn idxs5_on() -> bool { opts().idxs5 }
 /// XTX_Q4_GDNPRE8 (default off: measured slower or equal in the prefill A/B): GDN prefill conv + norms over 8 tokens per workgroup (q4b_gdn_pre8) instead of gdn_pre_b
 pub fn gdnpre8_on() -> bool { opts().gdnpre8 }
 
+pub mod cold;
 mod spec;
 pub use spec::{draft_prompt, DHead, Spec};
 mod batch;
@@ -502,8 +505,12 @@ impl<'g> Q4<'g> {
                 bail!("XTX_Q4_PAGED_KV with QSA requires direct selection attention (XTX_Q4_SELATT_DEC / XTX_Q4_SELATT not 0)");
             }
         }
-        let kv_ctx = if paged_on { kv_pool } else { ctx };
-        let kv_bytes = n_attn * hp.n_head_kv * (kv.hsk(kv_ctx) + kv.hsv(kv_ctx));
+        let cc = cold::cfg();
+        let tier_area = if cc.tokens > 0 { if !paged_on { bail!("--kv-cold-tokens needs the paged K/V pool"); } cold::check(cc, kv_pool, kv.kq8 && kv.vq8, qsa)? } else { 0 };
+        // kv_ctx: the pages of both tiers (strides, page ids); the K/V in VRAM is only kv_pool of them
+        let kv_ctx = if paged_on { kv_pool + cc.tokens } else { ctx };
+        let kv_vram = if cc.tokens > 0 { kv_pool } else { kv_ctx };
+        let kv_bytes = n_attn * hp.n_head_kv * (kv.hsk(kv_vram) + kv.hsv(kv_vram));
         if qsa && (kv.kq8 || kv.vq8 || kv.vq4) && !(selatt_dec() && spec::selatt_enabled()) { bail!("QSA sparse attention with a q8_0 KV cache needs the direct selection attention (XTX_Q4_SELATT_DEC / XTX_Q4_SELATT not 0)"); }
         let need_dec_scr = qsa && !selatt_dec();
         let idx_bytes = if qsa { n_attn * (max_slots * IDXR_RING * 256 + kv_ctx / 4 * 256) + ctx + if need_dec_scr { 2 * (kv.hsk(QSA_SCR) + kv.hsv(QSA_SCR)) } else { 0 } } else { 0 };
@@ -536,8 +543,18 @@ impl<'g> Q4<'g> {
         if total_mb > budget_mb { bail!("needs ~{total_mb} MB > budget {budget_mb} MB (use --stream, fewer --layers, or --budget-mb)"); }
         let mut blocks: Vec<Option<DevBuf>> = (0..plans.len()).map(|_| None).collect();
         let mut staging = None;
+        let (files, rbuf) = (g.open_files(path)?, RefCell::new(vec![0u8; 16 << 20]));
         let upload = |pl: &Plan, base: *mut c_void| -> Result<()> {
-            for &(dst, ti, so, len) in &pl.copies { h.h2d_ptr(p(base, dst), &g.bytes(&g.tensors[ti])[so..so + len])?; }
+            let mut buf = rbuf.borrow_mut();
+            for &(dst, ti, so, len) in &pl.copies {
+                let mut o = 0;
+                while o < len {
+                    let n = (len - o).min(buf.len());
+                    g.read_tensor(&files, &g.tensors[ti], so + o, &mut buf[..n])?;
+                    h.h2d_ptr(p(base, dst + o), &buf[..n])?;
+                    o += n;
+                }
+            }
             for (dst, v) in &pl.host { h.h2d_ptr(p(base, *dst), v)?; }
             Ok(())
         };
@@ -548,6 +565,7 @@ impl<'g> Q4<'g> {
         } else {
             for &i in &used { let bb = h.alloc(plans[i].bytes)?; upload(&plans[i], bb.ptr)?; blocks[i] = Some(bb); }
         }
+        drop((files, rbuf));
         let a = |n: usize| h.alloc(n);
         let b = Bufs {
             r: a(sz(HD))?, xnf: a(sz(HD))?, xnq: a(HD)?, xnd: a(sz(HD / 32))?, li_a: a(sz(264))?, li_f: a(sz(264))?, lq: a(256)?, ld: a(sz(8))?,
@@ -558,7 +576,8 @@ impl<'g> Q4<'g> {
             logits: a(sz(hp.n_vocab))?,
             tok: a(4)?, pos: a(4)?, zero: a(4)?, amx: a(AMX_BYTES)?, err: a(16)?,
             conv: a(max_slots * n_gdn.max(1) * sz(RING * GDN_CONV_CH))?, state: a(max_slots * n_gdn.max(1) * sz(gstride))?,
-            kc: a(n_attn.max(1) * hp.n_head_kv * kv.hsk(kv_ctx))?, vc: a(n_attn.max(1) * hp.n_head_kv * kv.hsv(kv_ctx))?,
+            kc: if cc.tokens > 0 { h.alloc_split(n_attn.max(1) * hp.n_head_kv, &[(kv_pool * 256, cc.tokens * 256), (kv_pool * 16, cc.tokens * 16)])? } else { a(n_attn.max(1) * hp.n_head_kv * kv.hsk(kv_ctx))? },
+            vc: if cc.tokens > 0 { h.alloc_split(n_attn.max(1) * hp.n_head_kv, &[(kv_pool * 256, cc.tokens * 256), (kv_pool * 16, cc.tokens * 16)])? } else { a(n_attn.max(1) * hp.n_head_kv * kv.hsv(kv_ctx))? },
             e: a(sz(D))?, pkv: a(sz(HD + D))?, pring: a(max_slots * sz(PRING * HD))?, pdbg: a(sz(4 + 2 * HD))?,
             hrows: h.host_alloc(16 * PLE_ROW)?, htok: h.host_alloc(64)?, cnt: a(64)?, bar: a(128)?, part: a(sz(256))?,
             idxr: a(if qsa { max_slots * n_attn * IDXR_RING * 256 } else { 4 })?, idxp: a(if qsa { n_attn * kv_ctx / 4 * 256 } else { 4 })?, iproj: a(sz(IDX_PROJ_ROWS))?,
@@ -594,8 +613,14 @@ impl<'g> Q4<'g> {
                  crate::models::qwen4::big4::hc_f16_on() as u8, crate::models::qwen4::big4::moe_persist_on() as u8, crate::models::qwen4::big4::moe_lpt_on() as u8,
                  crate::models::qwen4::big4::idx_wmma_mode(), crate::models::qwen4::big4::fdxfuse_on() as u8, pfsel_min(),
                  crate::models::qwen4::big4::gdn_pre8h_on() as u8, crate::core::spec::ngdraft::suffix_on() as u8);
+        let cold = if cc.tokens > 0 {
+            let pt = crate::core::kvpool::PAGE_TOKENS;
+            println!("q4: K/V tiers: {kv_pool} tokens in VRAM + {} in pinned host RAM ({} MB), {} slots per layer, prompt groups of {}",
+                     cc.tokens, n_attn * hp.n_head_kv * (kv.hsk(cc.tokens) + kv.hsv(cc.tokens)) >> 20, cc.slots, cc.group);
+            Some(cold::Cold::new(h, n_attn, kv_pool / pt, cc.tokens / pt, cc)?)
+        } else { None };
         let paged = if paged_on {
-            let pg = crate::core::kvpool::PagedKv::new(h, ctx, kv_ctx)?;
+            let pg = crate::core::kvpool::PagedKv::new(h, ctx, kv_ctx, (cc.tokens > 0).then(|| (kv_pool / crate::core::kvpool::PAGE_TOKENS, tier_area)))?;
             println!("q4: paged KV pool active ({} pages x {} tok, slots={max_slots}, perm={})", pg.ctx_phys / crate::core::kvpool::PAGE_TOKENS, crate::core::kvpool::PAGE_TOKENS, crate::core::kvpool::paged_perm_on() as u8);
             Some(pg)
         } else { None };
@@ -603,7 +628,7 @@ impl<'g> Q4<'g> {
                       head, head_mix, embd, b, pb, max_slots, kv_ctx, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
                       ple: gather, ple_layer, hcpf_fused: hcpf_fused(), qsa,
                       logits_from: Cell::new(0), qsa_short: Cell::new(false), pos_shift: Cell::new(0), gstride, mtp: mtpw, vb,
-                      smp, smp_on: Cell::new(false), paged };
+                      smp, smp_on: Cell::new(false), paged, cold };
         h.memset(&md.b.err, 0)?;
         md.reset(h)?;
         Ok(md)
@@ -651,6 +676,7 @@ impl<'g> Q4<'g> {
         h.sync()
     }
     pub fn ensure_pages(&self, h: &Hip, slot: usize, up_to_tokens: usize) -> Result<()> {
+        if self.cold.is_some() { return self.tier_ensure(h, slot, up_to_tokens); }
         if let Some(pg) = &self.paged { pg.ensure_pages(h, slot, up_to_tokens)?; }
         Ok(())
     }
@@ -841,10 +867,14 @@ impl<'g> Q4<'g> {
     pub fn lookup_prefix(&self, tokens: &[i32]) -> Option<Vec<u32>> {
         self.paged.as_ref().and_then(|pg| pg.lookup_prefix(tokens))
     }
+    pub fn active_prefix_pages(&self, tokens: &[i32]) -> usize {
+        self.paged.as_ref().map(|pg| pg.active_prefix_pages(tokens)).unwrap_or(0)
+    }
     pub fn register_full_pages(&self, slot: usize, tokens: &[i32]) {
         if let Some(pg) = &self.paged { pg.register_full_pages(slot, tokens); }
     }
     pub fn match_prefix(&self, h: &Hip, slot: usize, tokens: &[i32]) -> Result<usize> {
+        if self.cold.is_some() { return self.tier_match(h, slot, tokens); }
         match &self.paged { Some(pg) => pg.match_prefix(h, slot, tokens), None => Ok(0) }
     }
     pub fn available_pages(&self) -> usize {
@@ -1043,6 +1073,7 @@ impl<'g> Q4<'g> {
                 self.run(h, &self.k.idx_select, (1, 1, 1), 1024, &mut Args::new().buf(&b.scores).ptr(pos).i32(topk as i32).buf(&b.sel))?;
             }
         }
+        self.promote(h, p(b.sel.ptr, 0), 1, kvl, kcl, vcl, false)?;
         if self.selatt_direct() { return Ok(()); }
         let _o = prof::op(|| Op::new("kv_gather").lt("qsa"));
         self.run(h, &self.k.kv_gather, ((topk + 1) as u32, 2, 1), 64, &mut Args::new().ptr(kcl).ptr(vcl).i64(self.kv.hsk(ctx) as i64)
@@ -1616,6 +1647,8 @@ impl<'g> Q4<'g> {
                             };
                             let row_b = QSA_SEL_ROW * 4;
                             let sbx = if pair_k.is_some() { x.sb } else { sbx };
+                            let pf_grp = if self.cold_on() { self.cold.as_ref().unwrap().group } else { usize::MAX };
+                            let sbx = if pair_k.is_none() { sbx.min(pf_grp) } else { sbx };
                             if pair_k.is_some() && u * row_b + u.div_ceil(2) * QSA_UNION_ROW * 4 > x.moe_b {
                                 bail!("QSA prefill: the selection rows of {u} tokens do not fit in the MoE scratch ({} bytes)", x.moe_b);
                             }
@@ -1639,6 +1672,7 @@ impl<'g> Q4<'g> {
                                 }
                                 let selp = p(x.mask, 4);
                                 if pair_k.is_none() {
+                                    self.promote(h, selrows, nt, ly.kv_idx, kcl, vcl, true)?;
                                     let nsp = (u / nt).clamp(1, 8);
                                     {
                                         let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::core::shared::ATT_FPK, selp));
@@ -1653,17 +1687,26 @@ impl<'g> Q4<'g> {
                                 t0 += nt;
                             }
                             if let Some(k2) = pair_k {
-                                let (np, un) = (u.div_ceil(2) as u32, p(x.mtp_x16, u * row_b));
-                                {
-                                    let _o = prof::op(|| Op::new("sel_union").lt("qsa").tok(u));
-                                    self.run(h, &self.b4.b_sel_union2, (np, 1, 1), 256, &mut Args::new().ptr(x.mtp_x16).i32(QSA_SEL_ROW as i32)
-                                        .i32(u as i32).i32((self.kv_ctx / 4) as i32).ptr(un).i32(QSA_UNION_ROW as i32))?;
+                                let un = p(x.mtp_x16, u * row_b);
+                                // cold tier: groups of rows, so that the pools of one group fit in the slots; else one launch
+                                let mut g0 = 0;
+                                while g0 < u {
+                                    let ng = (u - g0).min(pf_grp);
+                                    let np = ng.div_ceil(2) as u32;
+                                    let rows = p(x.mtp_x16, g0 * row_b);
+                                    self.promote(h, rows, ng, ly.kv_idx, kcl, vcl, true)?;
+                                    {
+                                        let _o = prof::op(|| Op::new("sel_union").lt("qsa").tok(ng));
+                                        self.run(h, &self.b4.b_sel_union2, (np, 1, 1), 256, &mut Args::new().ptr(rows).i32(QSA_SEL_ROW as i32)
+                                            .i32(ng as i32).i32((self.kv_ctx / 4) as i32).ptr(un).i32(QSA_UNION_ROW as i32))?;
+                                    }
+                                    let _o = prof::op(|| Op::new("attn").tok(ng));
+                                    self.run(h, k2, (np, 2, 1), 128, &mut Args::new().ptr(p(x.q16, g0 * 16 * 256 * 2)).ptr(kcl).ptr(vcl)
+                                        .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
+                                        .i32(self.kv_ctx as i32).i32(ng as i32).ptr(un).i32(QSA_UNION_ROW as i32)
+                                        .ptr(p(x.proj, g0 * ly.qkv.nrows * 4)).i32(ly.qkv.nrows as i32).i32(self.kv.vrot as i32).ptr(p(x.o16, g0 * OUT_DIM * 2)))?;
+                                    g0 += ng;
                                 }
-                                let _o = prof::op(|| Op::new("attn").tok(u));
-                                self.run(h, k2, (np, 2, 1), 128, &mut Args::new().ptr(x.q16).ptr(kcl).ptr(vcl)
-                                    .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
-                                    .i32(self.kv_ctx as i32).i32(u as i32).ptr(un).i32(QSA_UNION_ROW as i32)
-                                    .ptr(x.proj).i32(ly.qkv.nrows as i32).i32(self.kv.vrot as i32).ptr(x.o16))?;
                             }
                         } else if pos0 + u - 1 > QSA_SHORT_MAX || no_short() {
                             masked = true;
