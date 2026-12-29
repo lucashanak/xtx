@@ -126,7 +126,7 @@ mod tests {
     use super::*;
     #[test]
     fn pack_covers_every_byte_once() {
-        let ps = [(1000, 0, 0, 10), (5000, 1, 7, 300), (9000, 2, 0, 64), (20000, 3, 1, 0), (30000, 4, 0, 257)].map(|(dst, tensor, from, len)| Piece { dst, tensor, from, len });
+        let ps = [(1000, 0, 0, 10), (5000, 1, 7, 300), (9000, 2, 0, 64), (20000, 3, 1, 0), (30000, 4, 0, 259)].map(|(dst, tensor, from, len)| Piece { dst, tensor, from, len });
         for chunk in [64, 128, 192, 1024] {
             let jobs = pack(&ps, chunk);
             let mut seen = std::collections::BTreeMap::new();
