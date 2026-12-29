@@ -2,7 +2,7 @@
 pub mod prep;
 pub mod store;
 pub mod vit;
-pub use prep::{Config, Grid};
+pub use prep::Config;
 
 /// width of an encoder row = n_embd
 pub const EMBD: usize = 2048;

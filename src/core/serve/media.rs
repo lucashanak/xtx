@@ -27,7 +27,7 @@ pub fn first_cells(toks: &[i32]) -> Vec<(usize, i32)> {
 
 /// An image that a request holds on to until it ends (its rows may be needed again after a swap)
 #[derive(Clone)]
-pub struct Held { pub image: usize, pub keep: Arc<dyn Any + Send + Sync> }
+pub struct Held { pub image: usize, pub _keep: Arc<dyn Any + Send + Sync> }
 
 /// the first id of a prompt that is neither in the vocabulary nor a cell of the request's own images
 pub fn bad_id(prompt: &[i32], held: &[Held], n_vocab: usize) -> Option<i32> {
@@ -43,7 +43,7 @@ mod tests {
         assert!(t > 0 && is_cell(t) && image_of(t) == MAX_IMAGES - 1 && index_of(t) == MAX_CELLS - 1);
         let p = [1, 2, cell(5, 0), cell(5, 1), 3, cell(5, 0), cell(5, 1)];
         assert_eq!(first_cells(&p), vec![(2, cell(5, 0)), (5, cell(5, 0))]);
-        let held = [Held { image: 5, keep: Arc::new(()) }];
+        let held = [Held { image: 5, _keep: Arc::new(()) }];
         assert_eq!(bad_id(&p, &held, 100), None);
         assert_eq!(bad_id(&p, &[], 100), Some(cell(5, 0)));
         assert_eq!(bad_id(&[1, 100], &held, 100), Some(100));

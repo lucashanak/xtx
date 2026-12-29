@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-mod tier;
+pub(crate) mod tier;
 #[allow(unused_imports)]
 pub use tier::{independent_steps, TierPlan, TierStats};
 
@@ -412,10 +412,10 @@ pub struct PagedKernels {
 }
 
 impl PagedKernels {
-    pub fn load(h: &Hip) -> Result<Self> {
+    /// `sp`: the indexer score kernels with packed wave sums
+    pub fn load(h: &Hip, sp: bool) -> Result<Self> {
         let m = h.load_module(&std::fs::read("kernels/paged.hsaco").context("kernels/paged.hsaco (run ./build.sh)")?)?;
         let kk = |n: &str| h.kernel(&m, n);
-        let sp = crate::models::qwen4::opts::opts().scorep;
         let mut fattn = HashMap::new();
         let mut fattn_t = HashMap::new();
         let mut fattn_qsa = HashMap::new();
@@ -519,13 +519,13 @@ pub struct PagedKv {
 
 impl PagedKv {
     /// `tier`: (hot pages, slot-area pages) of a pool with a cold tier
-    pub fn new(h: &Hip, ctx_slot: usize, ctx_pool_tokens: usize, tier: Option<(usize, usize)>) -> Result<Self> {
+    pub fn new(h: &Hip, ctx_slot: usize, ctx_pool_tokens: usize, tier: Option<(usize, usize)>, score_packed: bool) -> Result<Self> {
         if !ctx_slot.is_multiple_of(PAGE_TOKENS) || !ctx_pool_tokens.is_multiple_of(PAGE_TOKENS) {
             bail!("PagedKv: ctx {ctx_slot} and pool {ctx_pool_tokens} must be multiples of {PAGE_TOKENS}");
         }
         let max_pages = ctx_slot / PAGE_TOKENS;
         let num_pages = ctx_pool_tokens / PAGE_TOKENS;
-        let k = PagedKernels::load(h)?;
+        let k = PagedKernels::load(h, score_packed)?;
         let pool = RefCell::new(match tier {
             None => KvPool::new(num_pages, max_pages, MAX_SLOTS, paged_perm_on()),
             Some((hot, area)) => KvPool::new_tiered(hot, num_pages - hot, area, max_pages, MAX_SLOTS)?,
