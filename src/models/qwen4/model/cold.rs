@@ -1,14 +1,10 @@
 //! Tiered K/V of the paged pool: the configuration, the promote step in front of the sparse attention, and the device side of a
 //! `TierPlan` (page copies, page-table upload, stale slot copies). See kernels/models/qwen4/cold.hip.
 use super::*;
+pub use crate::core::kvpool::tier::cfg;
+use crate::core::kvpool::tier::ColdCfg;
 use crate::core::kvpool::{independent_steps, KvPool, TierPlan, PAGE_TOKENS};
 
-/// `--kv-cold-tokens`, `--kv-cold-slots`, `--kv-cold-group`; set once before the model is built. tokens == 0: off
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ColdCfg { pub tokens: usize, pub slots: usize, pub group: usize }
-static CFG: std::sync::OnceLock<ColdCfg> = std::sync::OnceLock::new();
-pub fn set_cfg(c: ColdCfg) { let _ = CFG.set(c); }
-pub fn cfg() -> ColdCfg { CFG.get().copied().unwrap_or_default() }
 /// most pages of the K/V tiers: `q4b_sel_union2` tracks 131072 pools
 pub const TIER_MAX_TOKENS: usize = 524_288;
 /// the tiers are mapped in units of 2 MiB of q8_0 values

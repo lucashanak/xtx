@@ -86,7 +86,7 @@ impl Store {
         self.recent.retain(|e| e.0 != i);
         self.recent.push_back((i, im.clone()));
         while self.recent.len() > KEEP { self.recent.pop_front(); }
-        Held { image: i, keep: im }
+        Held { image: i, _keep: im }
     }
 }
 

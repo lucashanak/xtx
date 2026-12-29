@@ -12,6 +12,14 @@
 //! * the first `head_keep` and last `tail_keep` pages of an active slot are never demoted: a cold page is not written again.
 use super::*;
 use std::cmp::Reverse;
+
+/// `--kv-cold-tokens`, `--kv-cold-slots`, `--kv-cold-group`; set once before the model is built. tokens == 0: off
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ColdCfg { pub tokens: usize, pub slots: usize, pub group: usize }
+static CFG: std::sync::OnceLock<ColdCfg> = std::sync::OnceLock::new();
+pub fn set_cfg(c: ColdCfg) { let _ = CFG.set(c); }
+pub fn cfg() -> ColdCfg { CFG.get().copied().unwrap_or_default() }
+
 use std::collections::HashSet;
 
 const DEMOTE_BATCH: usize = 32;

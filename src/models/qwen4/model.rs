@@ -624,7 +624,7 @@ impl<'g> Q4<'g> {
             Some(cold::Cold::new(h, n_attn, kv_pool / pt, cc.tokens / pt, cc)?)
         } else { None };
         let paged = if paged_on {
-            let pg = crate::core::kvpool::PagedKv::new(h, ctx, kv_ctx, (cc.tokens > 0).then(|| (kv_pool / crate::core::kvpool::PAGE_TOKENS, tier_area)))?;
+            let pg = crate::core::kvpool::PagedKv::new(h, ctx, kv_ctx, (cc.tokens > 0).then(|| (kv_pool / crate::core::kvpool::PAGE_TOKENS, tier_area)), crate::models::qwen4::opts::opts().scorep)?;
             println!("q4: paged KV pool active ({} pages x {} tok, slots={max_slots}, perm={})", pg.ctx_phys / crate::core::kvpool::PAGE_TOKENS, crate::core::kvpool::PAGE_TOKENS, crate::core::kvpool::paged_perm_on() as u8);
             Some(pg)
         } else { None };

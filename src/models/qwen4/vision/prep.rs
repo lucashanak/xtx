@@ -81,11 +81,6 @@ pub struct Grid { pub nx: u32, pub ny: u32 }
 
 impl Grid {
     pub fn tokens(self) -> u32 { self.nx * self.ny }
-    /// what the image adds to the text position: the next token after it is at `p + advance`
-    pub fn advance(self) -> u32 { self.nx.max(self.ny) }
-    /// M-RoPE position `(t, y, x)` of embedding `i` of an image whose first cell has the text position `p` (llama.cpp
-    /// `mtmd_image_tokens_get_decoder_pos`)
-    pub fn pos(self, p: u32, i: u32) -> [u32; 3] { [p, p + i / self.nx, p + i % self.nx] }
 }
 
 

@@ -35,6 +35,7 @@ pub static ENTRY: ModelEntry = ModelEntry {
         ("generate", |a| cmd::generate(a, &a[2])),
         ("chat4", chat::cmd),
         ("ngram-probe", ngram::cmd),
+        ("vit-test", vision::vit::test_cmd),
         ("parse-stream", chat::parse_stream_cmd),
     ],
     serve: serve::serve_entry,

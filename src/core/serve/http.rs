@@ -932,7 +932,7 @@ pub fn serve_cfg(a: &[String]) -> Result<Option<ServeCfg>> {
     let cold_slots = num(&["--kv-cold-slots"], 8192)?;
     let cold_group = num(&["--kv-cold-group"], 128)?;
     if ac.host_snaps > 0 && (cold == 0 || np < 2 || nsnap == 0) { bail!("--snapshots-host needs --kv-cold-tokens, -np >= 2 and --snapshots >= 1"); }
-    if cold > 0 { crate::models::qwen4::model::cold::set_cfg(crate::models::qwen4::model::cold::ColdCfg { tokens: cold, slots: cold_slots, group: cold_group }); }
+    if cold > 0 { crate::core::kvpool::tier::set_cfg(crate::core::kvpool::tier::ColdCfg { tokens: cold, slots: cold_slots, group: cold_group }); }
     if kv_pool % 64 != 0 || (np >= 2 && kv_pool + cold < ctx) {
         bail!("--kv-pool-tokens ({kv_pool}) must be a multiple of 64 and >= ctx ({ctx}) when -np >= 2");
     }
