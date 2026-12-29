@@ -8,6 +8,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 
+mod tier;
+#[allow(unused_imports)]
+pub use tier::{independent_steps, TierPlan, TierStats};
+
 pub const PAGE_TOKENS: usize = 64;
 pub const MAX_SLOTS: usize = 4;
 
@@ -67,6 +71,8 @@ pub struct KvPool {
     prefix_cache: HashMap<u64, u32>,
     slots: Vec<SlotPages>,
     clock: u64,
+    /// `--kv-cold-tokens`: placement over VRAM and host pages (None = every page in VRAM, the code below unchanged)
+    tier: Option<tier::Tier>,
 }
 
 impl KvPool {
@@ -93,10 +99,12 @@ impl KvPool {
             prefix_cache: HashMap::new(),
             slots: vec![SlotPages::default(); max_slots],
             clock: 0,
+            tier: None,
         }
     }
 
     pub fn num_pages(&self) -> usize {
+        if self.tier.is_some() { return self.tier_total(); }
         self.num_pages
     }
 
@@ -174,6 +182,7 @@ impl KvPool {
             self.clock += 1;
             self.page_last_used[pg] = self.clock;
             if self.slots[slot].hashes[b].is_none() {
+                if self.tier.is_some() { self.touch_older_copy(h); }
                 if !self.prefix_cache.contains_key(&h) && self.page_hash[pg].is_none() {
                     self.page_hash[pg] = Some(h);
                     self.prefix_cache.insert(h, pg as u32);
@@ -212,6 +221,12 @@ impl KvPool {
             pages.push(*self.prefix_cache.get(&h)?);
         }
         Some(pages)
+    }
+
+    /// Pages of the cached prefix `tokens` that an active slot holds (`refcnt > 0`). The other cached pages count as
+    /// available (`available_pages`), so admission must not also subtract them from the need of a request.
+    pub fn active_prefix_pages(&self, tokens: &[i32]) -> usize {
+        self.lookup_prefix(tokens).map(|v| v.iter().filter(|&&pg| self.refcnt[pg as usize] > 0).count()).unwrap_or(0)
     }
 
     /// Attach complete 64-token cached pages matching `tokens` into empty `slot` via Copy-on-Write (`refcnt += 1`).
@@ -289,10 +304,11 @@ impl KvPool {
             if self.refcnt[p] == 0 {
                 self.page_last_used[p] = now;
                 if self.page_hash[p].is_none() {
-                    self.free_pages.push(pg);
+                    if self.tier.is_some() { self.tier_put_free(pg); } else { self.free_pages.push(pg); }
                 }
             }
         }
+        if self.tier.is_some() { self.note_release(now); self.tier_note(); }
     }
 
     pub fn slot_pages(&self, slot: usize) -> &[u32] {
@@ -328,6 +344,7 @@ impl KvPool {
     }
 
     pub fn available_pages(&self) -> usize {
+        if self.tier.is_some() { return self.tier_available(); }
         let cached = (0..self.num_pages)
             .filter(|&p| self.refcnt[p] == 0 && self.page_hash[p].is_some())
             .count();
@@ -341,11 +358,11 @@ impl KvPool {
             .filter(|&p| self.refcnt[p] == 0 && self.page_hash[p].is_some())
             .count();
         KvPoolStats {
-            total_pages: self.num_pages,
+            total_pages: self.num_pages(),
             active_pages,
             shared_pages,
             cached_pages,
-            free_pages: self.free_pages.len(),
+            free_pages: if self.tier.is_some() { self.tier_free() } else { self.free_pages.len() },
         }
     }
 }
@@ -397,6 +414,7 @@ impl PagedKernels {
     pub fn load(h: &Hip) -> Result<Self> {
         let m = h.load_module(&std::fs::read("kernels/paged.hsaco").context("kernels/paged.hsaco (run ./build.sh)")?)?;
         let kk = |n: &str| h.kernel(&m, n);
+        let sp = crate::models::qwen4::opts::opts().scorep;
         let mut fattn = HashMap::new();
         let mut fattn_t = HashMap::new();
         let mut fattn_qsa = HashMap::new();
@@ -424,7 +442,7 @@ impl PagedKernels {
             q4v_ingest_kv_idx_prep: kk("q4v_ingest_kv_idx_prep_paged")?,
             q4_idx_prep: kk("q4_idx_prep_paged")?,
             q4v_idx_prep: kk("q4v_idx_prep_paged")?,
-            q4v_idx_score_bn: (1..=8).map(|b| kk(&format!("q4v_idx_score_b{b}_paged"))).collect::<Result<Vec<_>>>()?,
+            q4v_idx_score_bn: (1..=8).map(|b| kk(&format!("q4v_idx_score_{}{b}_paged", if sp { "p" } else { "b" }))).collect::<Result<Vec<_>>>()?,
             q4v_idx_scsel: (1..=5).map(|b| kk(&format!("q4v_idx_scsel_b{b}_paged"))).collect::<Result<Vec<_>>>()?,
             fattn,
             fattn_t,
@@ -440,7 +458,7 @@ impl PagedKernels {
             attn_prep_ms: kk("attn_prep_ms")?,
             q4_idx_prep_ms: kk("q4_idx_prep_ms")?,
             q4_attn_idx_prep_ms: kk("q4_attn_idx_prep_ms")?,
-            q4_idx_score_ms: kk("q4_idx_score_ms")?,
+            q4_idx_score_ms: kk(if sp { "q4_idx_score_p_ms" } else { "q4_idx_score_ms" })?,
             q4_idx_select3_ms: kk("q4_idx_select3_ms")?,
             sample_b_ms: kk("sample_b_ms")?,
             q4_hist_push_ms: kk("q4_hist_push_ms")?,
@@ -466,14 +484,18 @@ pub struct PagedKv {
 }
 
 impl PagedKv {
-    pub fn new(h: &Hip, ctx_slot: usize, ctx_pool_tokens: usize) -> Result<Self> {
+    /// `tier`: (hot pages, slot-area pages) of a pool with a cold tier
+    pub fn new(h: &Hip, ctx_slot: usize, ctx_pool_tokens: usize, tier: Option<(usize, usize)>) -> Result<Self> {
         if !ctx_slot.is_multiple_of(PAGE_TOKENS) || !ctx_pool_tokens.is_multiple_of(PAGE_TOKENS) {
             bail!("PagedKv: ctx {ctx_slot} and pool {ctx_pool_tokens} must be multiples of {PAGE_TOKENS}");
         }
         let max_pages = ctx_slot / PAGE_TOKENS;
         let num_pages = ctx_pool_tokens / PAGE_TOKENS;
         let k = PagedKernels::load(h)?;
-        let pool = RefCell::new(KvPool::new(num_pages, max_pages, MAX_SLOTS, paged_perm_on()));
+        let pool = RefCell::new(match tier {
+            None => KvPool::new(num_pages, max_pages, MAX_SLOTS, paged_perm_on()),
+            Some((hot, area)) => KvPool::new_tiered(hot, num_pages - hot, area, max_pages, MAX_SLOTS)?,
+        });
         let bt_bytes = MAX_SLOTS * max_pages * 4;
         let bt_dev = h.alloc(bt_bytes)?;
         h.memset(&bt_dev, 0)?;
@@ -516,6 +538,24 @@ impl PagedKv {
         h.h2d_async(dst, src, (hi - lo) * 4)
     }
 
+    /// write the entries `(slot, logical page)` (sorted) to the page table; the caller made sure that no upload of them is pending
+    pub fn upload_entries(&self, h: &Hip, e: &[(usize, usize)]) -> Result<()> {
+        let pool = self.pool.borrow();
+        let mut i = 0;
+        while i < e.len() {
+            let (s, lo) = e[i];
+            let mut n = 1;
+            while i + n < e.len() && e[i + n] == (s, lo + n) { n += 1; }
+            let off = (s * self.max_pages + lo) * 4;
+            for (k, &pg) in pool.slot_pages(s)[lo..lo + n].iter().enumerate() {
+                unsafe { std::ptr::write_volatile(((self.bt_pinned.ptr as *mut u8).add(off) as *mut i32).add(k), pg as i32); }
+            }
+            unsafe { h.h2d_async((self.bt_dev.ptr as *mut u8).add(off) as _, (self.bt_pinned.ptr as *mut u8).add(off) as _, n * 4)?; }
+            i += n;
+        }
+        Ok(())
+    }
+
     pub fn reset_slot(&self, h: &Hip, slot: usize) -> Result<()> {
         h.sync()?;
         self.pool.borrow_mut().release_slot(slot);
@@ -531,6 +571,10 @@ impl PagedKv {
 
     pub fn lookup_prefix(&self, tokens: &[i32]) -> Option<Vec<u32>> {
         self.pool.borrow().lookup_prefix(tokens)
+    }
+
+    pub fn active_prefix_pages(&self, tokens: &[i32]) -> usize {
+        self.pool.borrow().active_prefix_pages(tokens)
     }
 
     pub fn register_full_pages(&self, slot: usize, tokens: &[i32]) {
@@ -592,6 +636,21 @@ mod tests {
         let st = pool.stats();
         assert_eq!(st.active_pages + st.cached_pages + st.free_pages, st.total_pages);
         assert!(st.shared_pages <= st.active_pages);
+    }
+
+    #[test]
+    fn active_prefix_pages_excludes_available_cached_pages() {
+        let mut pool = KvPool::new(16, 16, 2, false);
+        let toks = seq_tokens(1, 4 * PAGE_TOKENS);
+        pool.ensure_slot_pages(0, toks.len()).unwrap();
+        pool.register_full_pages(0, &toks);
+        assert_eq!(pool.active_prefix_pages(&toks), 4);
+        pool.release_slot(0);
+        // cached, not held by a slot: part of available_pages, so no discount
+        assert!(pool.has_prefix(&toks));
+        assert_eq!((pool.available_pages(), pool.active_prefix_pages(&toks)), (16, 0));
+        assert_eq!(pool.match_prefix(1, &toks), toks.len());
+        assert_eq!((pool.available_pages(), pool.active_prefix_pages(&toks)), (12, 4));
     }
 
     #[test]

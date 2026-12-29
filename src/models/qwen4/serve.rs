@@ -165,7 +165,7 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let bdec = if multi_mode {
         let mut bd = BatchDecoder::new(&m, &h, graphs)?;
         let tw = Instant::now();
-        let nbg = bd.warmup(&m, &h)?;
+        let nbg = bd.warmup(&m, &h)? + m.cold_graphs(|| bd.warmup(&m, &h))?;
         if nbg > 0 { println!("batch decode: pre-captured {nbg} hipGraphs (np={np}) in {:.0} ms", tw.elapsed().as_secs_f64() * 1e3); }
         Some(bd)
     } else { None };
@@ -197,14 +197,15 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         };
         let mut sp = Spec4::new(&m, &h, nd, graphs)?.with_draft(dh)?.with_policy(a, MTP_ADAPTIVE_DEFAULT)?.with_ngram(a)?.with_tool_depth(k.tc as i32, k.tce as i32);
         let tw = Instant::now();
-        let ngr = sp.warmup(&m, &h)?;
+        let ngr = sp.warmup(&m, &h)? + m.cold_graphs(|| sp.warmup(&m, &h))?;
         println!("mtp: {nd} drafts per round ({}), pre-captured {ngr} hipGraphs in {:.0} ms", sp.pol.describe(), tw.elapsed().as_secs_f64() * 1e3);
         Some(sp)
     } else { None };
     let bspec = if multi_mode && np >= 2 && nd > 0 && m.has_mtp() && batch_mtp_on() {
         let mut bs = BatchSpec::new(&m, &h, graphs)?;
         let tw = Instant::now();
-        let nbsg = bs.warmup(&m, &h, spec.as_ref().and_then(|s| s.dh.as_ref()))?;
+        let dh = spec.as_ref().and_then(|s| s.dh.as_ref());
+        let nbsg = bs.warmup(&m, &h, dh)? + m.cold_graphs(|| bs.warmup(&m, &h, dh))?;
         if nbsg > 0 { println!("batch mtp: pre-captured {nbsg} hipGraphs (np={np}) in {:.0} ms", tw.elapsed().as_secs_f64() * 1e3); }
         Some(bs)
     } else { None };
