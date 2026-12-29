@@ -7,6 +7,26 @@ A fast LLM server for one AMD Radeon RX 7900 XTX. The host is Rust, the GPU kern
 - Long context: 256k tokens by default with Muse-Glimmer, 1M with an 8-bit KV cache <!-- @model muse -->
 - Live data at `/stats`
 
+## This fork
+
+Unofficial fork of [marbink/xtx](https://github.com/marbink/xtx). Based on upstream `95f5c97`. It adds, for Qwen4 only:
+
+- **K/V pages in host RAM**: four requests with a 256k limit each on one 24 GB card. Old pages stay in pinned host memory and the GPU reads them there.
+- **Image input**: PNG, JPEG, WebP and GIF as base64. A new image takes 0.3 to 0.4 s; a repeated one comes from the prompt cache. Remote URLs are refused.
+- **Anthropic Messages API**: `/v1/messages` and `/v1/messages/count_tokens`, with tools and images.
+
+| Flag | Meaning |
+| --- | --- |
+| `--kv-cold-tokens N` | tokens of K/V in host RAM, beside `--kv-pool-tokens` in VRAM (needs `-ctk q8_0 -ctv q8_0`) |
+| `--kv-cold-slots N`, `--kv-cold-group N` | tuning of the host tier (default 8192 and 128) |
+| `--snapshots-host N` | prompt snapshots in host RAM |
+| `--mmproj FILE` | the vision file of the model; turns image input on (needs `-np 2` or more) |
+| `--image-max-tokens N` | largest size of one image in tokens (default 1024) |
+
+Limits: a server run accepts 262,144 different images. An error in the image encoder ends the server.
+
+The performance tables below are from upstream, not from this fork.
+
 ## Performance
 
 Tokens per second on the same GPU with the same tokens. Context = the tokens already in the cache.
